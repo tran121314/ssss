@@ -73,6 +73,10 @@ jobs:
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
           EXPORT_OPTIONS_PLIST: Configuration/ExportOptions-AdHoc.plist
         run: |
+          set -o pipefail
+          LOG_FILE="$GITHUB_WORKSPACE/xcodebuild.log"
+          : > "$LOG_FILE"
+
           if [[ -f "ios-upload.zip" && ! -f "ios/TeleportationCam.xcodeproj/project.pbxproj" ]]; then
             unzip -q -o "ios-upload.zip" -d .
           elif [[ -f "ios/ios-upload.zip" && ! -f "ios/TeleportationCam.xcodeproj/project.pbxproj" ]]; then
@@ -81,9 +85,7 @@ jobs:
 
           PBXPROJ="$(find . -maxdepth 5 -path '*TeleportationCam.xcodeproj/project.pbxproj' | head -n 1 || true)"
           if [[ -z "$PBXPROJ" ]]; then
-            echo "=== Workspace contents ==="
-            ls -la
-            echo "ERROR: Chua co ma nguon iOS tren repo GitHub! Hay upload file ios/ios-upload.zip (hoac thu muc ios/) len repo tran121314/huy roi bam Commit changes." >&2
+            echo "::error::Missing iOS source files (TeleportationCam.xcodeproj not found)."
             exit 1
           fi
 
@@ -93,21 +95,44 @@ jobs:
 
           export PRODUCT_BUNDLE_IDENTIFIER="${INPUT_BUNDLE_ID:-com.vandung.teleportationcam}"
           sed -i '' 's/\r$//' scripts/*.sh
+
+          run_and_log() {
+            set +e
+            "$@" 2>&1 | tee -a "$LOG_FILE"
+            local rc=${PIPESTATUS[0]}
+            set -e
+            if [[ $rc -ne 0 ]]; then
+              echo "=== XCODEBUILD ERRORS ==="
+              grep -E "(error:|fatal error:|BUILD FAILED|ARCHIVE FAILED|TEST BUILD FAILED)" "$LOG_FILE" | tail -n 30 || true
+              echo "=== LAST 40 LOG LINES ==="
+              tail -n 40 "$LOG_FILE" || true
+              return $rc
+            fi
+          }
+
           if [[ "${RUN_SIM_TESTS:-false}" == "true" ]]; then
-            SKIP_TESTS=0 bash scripts/build_ipa.sh
+            run_and_log env SKIP_TESTS=0 bash scripts/build_ipa.sh
           else
-            xcodebuild build-for-testing \
+            run_and_log xcodebuild build-for-testing \
               -project TeleportationCam.xcodeproj \
               -scheme TeleportationCam \
               -destination "generic/platform=iOS Simulator" \
               -derivedDataPath build/DerivedData \
               CODE_SIGNING_ALLOWED=NO
-            SKIP_TESTS=1 bash scripts/build_ipa.sh
+            run_and_log env SKIP_TESTS=1 bash scripts/build_ipa.sh
           fi
 
           mkdir -p "$GITHUB_WORKSPACE/ipa-artifacts"
           cp -f build/ipa/*.ipa "$GITHUB_WORKSPACE/ipa-artifacts/"
           cp -f build/ipa/*.sha256 "$GITHUB_WORKSPACE/ipa-artifacts/"
+
+      - name: Upload Build Log (On Failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-failure-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
 
       - name: Upload Compiled IPA Artifact
         uses: actions/upload-artifact@v4
